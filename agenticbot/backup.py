@@ -157,11 +157,17 @@ def restore_backup(zip_path, data_dir, keep_old=True):
         shutil.rmtree(staging)
     staging.mkdir(parents=True)
     try:
+        staging_root = staging.resolve()
         with zipfile.ZipFile(zip_path) as zf:
             for info in zf.infolist():
-                # Path-traversal guard: only plain relative paths may be extracted.
+                # Path-traversal guard: only plain relative paths inside staging may be extracted.
                 name = info.filename
-                if name.startswith(('/', '\\')) or '..' in pathlib.PurePosixPath(name).parts:
+                posix = pathlib.PurePosixPath(name.replace('\\', '/'))
+                if (name.startswith(('/', '\\')) or '\\' in name or '..' in posix.parts
+                        or (len(name) >= 2 and name[1] == ':')):
+                    raise BackupError('Unsafe path inside backup: %r' % name)
+                dest = (staging / posix).resolve()
+                if not dest.is_relative_to(staging_root):
                     raise BackupError('Unsafe path inside backup: %r' % name)
             zf.extractall(staging)
         for rel in manifest.get('databases', []):

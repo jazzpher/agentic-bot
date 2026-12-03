@@ -299,18 +299,46 @@ class Scheduler:
             self.db.execute('UPDATE jobs SET last_status=?, last_result=?, runs=runs+1 WHERE id=?',
                             (status, (result_text or '')[:4000], job['id']))
 
-    def run_job(self, job):
+    def run_job(self, job, *, _reserved=False):
         """Run one job through the host runner, recording status. Safe to call from any thread."""
         if self.runner is None:
+            if _reserved:
+                with self.lock:
+                    self.running.discard(job['id'])
             raise ScheduleError('No runner configured.')
-        self.mark_started(job)
+        if not _reserved:
+            with self.lock:
+                if job['id'] in self.running:
+                    return 'skipped', 'Already running.'
+                self.running.add(job['id'])
+        status, text = 'error', ''
         try:
-            outcome = self.runner(job)
-            status, text = (outcome if isinstance(outcome, tuple) else ('completed', str(outcome or '')))
-        except Exception as exc:  # noqa: BLE001
-            status, text = 'error', type(exc).__name__ + ': ' + str(exc)[:500]
-        self.mark_finished(job, status, text)
+            self.mark_started(job)
+            try:
+                outcome = self.runner(job)
+                status, text = (outcome if isinstance(outcome, tuple) else ('completed', str(outcome or '')))
+            except Exception as exc:  # noqa: BLE001
+                status, text = 'error', type(exc).__name__ + ': ' + str(exc)[:500]
+            self.mark_finished(job, status, text)
+        finally:
+            with self.lock:
+                self.running.discard(job['id'])
         return status, text
+
+    def trigger_async(self, job):
+        """Atomically reserve ``job`` and start it in a background thread. Returns False if already running."""
+        with self.lock:
+            if job['id'] in self.running:
+                return False
+            self.running.add(job['id'])
+        try:
+            threading.Thread(target=self.run_job, args=(job,), kwargs={'_reserved': True},
+                             daemon=True, name='job-' + job['id']).start()
+        except Exception:
+            with self.lock:
+                self.running.discard(job['id'])
+            raise
+        return True
 
     def run_now(self, owner, jid):
         job = self.get(owner, jid)
@@ -333,7 +361,7 @@ class Scheduler:
             while not self._stop.wait(self.tick):
                 try:
                     for job in self.due():
-                        threading.Thread(target=self.run_job, args=(job,), daemon=True, name='job-' + job['id']).start()
+                        self.trigger_async(job)
                 except Exception:  # noqa: BLE001
                     pass
         self._thread = threading.Thread(target=loop, daemon=True, name='agenticbot-scheduler')

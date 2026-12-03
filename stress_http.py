@@ -156,6 +156,7 @@ class Stress:
         self.tasks = TaskManager(self.root / 'tasks.db', workspaces)
         self.conversations = ConversationStore(self.root / 'conversations.sqlite3')
         self.memory = MemoryStore(self.root / 'memory.sqlite3')
+        self.scheduler = webui.Scheduler(self.root / 'schedules.sqlite3')
         self.policies = PolicyStore(self.root / 'policies')
         self.approvals = ApprovalBroker(self.policies)
 
@@ -168,6 +169,7 @@ class Stress:
         patch(webui, 'TASKS', self.tasks, create=True)
         patch(webui, 'CONVERSATIONS', self.conversations, create=True)
         patch(webui, 'MEMORY', self.memory, create=True)
+        patch(webui, 'SCHEDULER', self.scheduler, create=True)
         patch(webui, 'POLICIES', self.policies, create=True)
         patch(webui, 'APPROVALS', self.approvals, create=True)
         patch(webui, 'agent_stream_fn', write_then_done('note.txt'))
@@ -198,7 +200,7 @@ class Stress:
             self.server.server_close()
         self._close_sessions()
         self.stack.close()
-        for store in (self.tasks, self.conversations, self.memory):
+        for store in (self.tasks, self.conversations, self.memory, self.scheduler):
             try:
                 store.close()
             except Exception:  # noqa: BLE001 - teardown must not hide the result

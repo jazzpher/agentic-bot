@@ -192,6 +192,7 @@ except (OSError, ValueError):
 clients = {}
 clients_lock = threading.Lock()
 provider_lock = threading.Lock()
+login_lock = threading.Lock()
 login_failures = {}
 LOGIN = """<!doctype html><html><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agentic Bot login</title><body style="font-family:system-ui;max-width:400px;margin:80px auto;padding:24px"><h1>Agentic Bot</h1><p>This app is private.</p><form method="post"><input type="password" name="password" placeholder="App password" required autocomplete="current-password"><button>Log in</button></form><p>{{ error }}</p></body></html>"""
 
@@ -248,10 +249,12 @@ def login():
     if request.method == 'POST':
         ip = login_client_ip()
         now = time.monotonic()
-        for key in [k for k, v in login_failures.items() if not v or now - v[-1] >= LOGIN_WINDOW]:
-            del login_failures[key]   # prune, so the dict cannot grow without bound
-        recent = [t for t in login_failures.get(ip, []) if now - t < LOGIN_WINDOW]
-        if len(recent) >= LOGIN_MAX_FAILURES and not known_device():
+        with login_lock:
+            for key in [k for k, v in login_failures.items() if not v or now - v[-1] >= LOGIN_WINDOW]:
+                del login_failures[key]   # prune, so the dict cannot grow without bound
+            recent = [t for t in login_failures.get(ip, []) if now - t < LOGIN_WINDOW]
+            locked_out = len(recent) >= LOGIN_MAX_FAILURES and not known_device()
+        if locked_out:
             return Response('Too many attempts. Try again in five minutes.', status=429)
         if hmac.compare_digest(request.form.get('password', ''), PASSWORD):
             session.clear(); session['authenticated'] = True; session['sid'] = OWNER_SID
@@ -259,7 +262,10 @@ def login():
             response.set_cookie(DEVICE_COOKIE, _device_signer().dumps(OWNER_SID), max_age=DEVICE_MAX_AGE, httponly=True,
                                 samesite=app.config['SESSION_COOKIE_SAMESITE'], secure=app.config['SESSION_COOKIE_SECURE'])
             return response
-        recent.append(now); login_failures[ip] = recent; error = 'Wrong password.'
+        with login_lock:
+            recent = [t for t in login_failures.get(ip, []) if now - t < LOGIN_WINDOW]
+            recent.append(now); login_failures[ip] = recent
+        error = 'Wrong password.'
     return render_template_string(LOGIN, error=error)
 
 
@@ -1062,6 +1068,7 @@ SCHEDULER = None
 MCP = None
 TELEGRAM = None
 NOTIFICATIONS = collections.defaultdict(list)     # owner -> [{...}] read by /notifications (cursor-based, never drained)
+notifications_lock = threading.Lock()
 NOTIFICATION_TTL = 24 * 3600                      # seconds a notification stays readable (a day: runs happen while you are away)
 PERSISTED_EVENTS = ('completion_check', 'tool_start', 'tool_end', 'approval', 'compaction', 'error', 'status', 'subagent_start', 'subagent_end',
                     'memory_saved', 'schedule_created')
@@ -1193,9 +1200,10 @@ def run_owner_turn(owner, workspace, cid, text, *, emit, stop, images=None, uplo
 
 
 def notify(owner, payload):
-    box = NOTIFICATIONS[owner]
-    box.append(dict(payload, time=time.time()))
-    del box[:-50]
+    with notifications_lock:
+        box = NOTIFICATIONS[owner]
+        box.append(dict(payload, time=time.time()))
+        del box[:-50]
 
 
 def run_scheduled_job(job):
@@ -1667,9 +1675,8 @@ def schedule_action(jid, action):
     if action == 'toggle':
         return json_response(sched.set_enabled(sid, jid, not job['enabled']))
     if action == 'run':
-        if jid in sched.running:
+        if not sched.trigger_async(job):
             return Response('Already running.', status=409)
-        threading.Thread(target=sched.run_job, args=(job,), daemon=True, name='job-' + jid).start()
         return json_response({'ok': True, 'started': True})
     return Response('Unknown action.', status=404)
 
@@ -1684,9 +1691,10 @@ def notifications_route():
     except (TypeError, ValueError):
         since = 0.0
     cutoff = time.time() - NOTIFICATION_TTL
-    box = [n for n in (NOTIFICATIONS.get(sid) or []) if n.get('time', 0) >= cutoff]
-    NOTIFICATIONS[sid] = box
-    fresh = [n for n in box if n.get('time', 0) > since]
+    with notifications_lock:
+        box = [n for n in (NOTIFICATIONS.get(sid) or []) if n.get('time', 0) >= cutoff]
+        NOTIFICATIONS[sid] = box
+        fresh = [n for n in box if n.get('time', 0) > since]
     return json_response(fresh)
 
 
@@ -1840,6 +1848,8 @@ def main():
         app.run(host=args.host, port=args.port, debug=False, threaded=True)
     finally:
         manager.close()
+        if TELEGRAM is not None:
+            TELEGRAM.stop()
         if SCHEDULER is not None:
             SCHEDULER.stop()
         if MCP is not None:

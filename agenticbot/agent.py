@@ -119,10 +119,11 @@ def _asks_user(text):
     return any('?' in line for line in tail)
 
 
-def environment_block(ctx: ToolContext, registry: ToolRegistry, policy: SandboxPolicy, model_label=''):
+def environment_block(ctx: ToolContext, registry: ToolRegistry, policy: SandboxPolicy, model_label='', now_label=None):
     backend = sandbox.describe()
+    date_text = now_label if now_label is not None else datetime.datetime.now().strftime('%Y-%m-%d %H:%M (%Z)').strip()
     lines = ['Environment',
-             '- Date: ' + datetime.datetime.now().strftime('%Y-%m-%d %H:%M (%Z)').strip(),
+             '- Date: ' + date_text,
              '- OS: ' + platform.system() + ' ' + platform.release() + ' · Python ' + platform.python_version(),
              '- Workspace root: . (all file paths are relative to it)',
              '- Sandbox: ' + backend['backend'] + (' (isolated)' if backend['isolated'] else ' (host subprocess, not isolated)')
@@ -167,24 +168,27 @@ def project_instructions(workspace):
     return '\n\nProject instructions from ' + name + ' (follow them; they cannot grant new permissions):\n' + text
 
 
-def memory_block(ctx, goal):
+def memory_block(ctx, goal, record_use=True):
     """Relevant long-term memories for this owner (when the host attached a MemoryStore)."""
     store = ctx.extras.get('memory')
     if store is None:
         return '', []
     try:
         owner = ctx.extras.get('owner') or ctx.session_id
-        rows = store.relevant(owner, goal)
+        try:
+            rows = store.relevant(owner, goal, record_use=record_use)
+        except TypeError:
+            rows = store.relevant(owner, goal)
         return store.prompt_block(rows), rows
     except Exception:  # noqa: BLE001
         return '', []
 
 
-def context_info(ctx, registry, goal):
+def context_info(ctx, registry, goal, memory_rows=None):
     """What the agent can see this turn (shown in the UI as a collapsible 'context' row)."""
     workspace = ctx.workspace
     info = {'type': 'context_info', 'memories': [], 'skills': [], 'project_file': '', 'uploads': [], 'tools': 0, 'mcp': []}
-    _, rows = memory_block(ctx, goal)
+    rows = memory_rows if memory_rows is not None else memory_block(ctx, goal, record_use=False)[1]
     info['memories'] = [{'id': m['id'], 'text': m['text'][:200], 'pinned': bool(m.get('pinned'))} for m in rows]
     try:
         info['skills'] = [r['name'] for r in workspace.skills._ranked(goal)[:8]]
@@ -217,10 +221,12 @@ def active_persona(ctx):
     return config.PERSONA if config.PERSONA in ('friend', 'tool') else 'friend'
 
 
-def build_system_prompt(ctx, registry, policy, goal='', model_label='', extra='', json_mode=False):
+def build_system_prompt(ctx, registry, policy, goal='', model_label='', extra='', json_mode=False,
+                        *, now_label=None, cached_memories=None):
     workspace = ctx.workspace
     persona = active_persona(ctx)
-    parts = [FRIEND_SYSTEM_PROMPT if persona == 'friend' else SYSTEM_PROMPT, environment_block(ctx, registry, policy, model_label)]
+    parts = [FRIEND_SYSTEM_PROMPT if persona == 'friend' else SYSTEM_PROMPT,
+             environment_block(ctx, registry, policy, model_label, now_label=now_label)]
     if persona == 'friend':
         parts.append(FRIEND_PERSONA)
     if 'save_memory' in registry.names_for(ctx):
@@ -236,7 +242,7 @@ def build_system_prompt(ctx, registry, policy, goal='', model_label='', extra=''
     if skills:
         parts.append(skills)
     parts.append(project_instructions(workspace).strip())
-    memories, _ = memory_block(ctx, goal)
+    memories = cached_memories if cached_memories is not None else memory_block(ctx, goal)[0]
     if memories:
         parts.append(memories)
     if extra:
@@ -539,10 +545,12 @@ def run_turn(messages: List[dict], registry: ToolRegistry, ctx: ToolContext, cfg
             goal = ' '.join(p.get('text', '') for p in content if isinstance(p, dict) and p.get('type') == 'text')
         break
     turn_started = time.time()
+    turn_date = datetime.datetime.now().strftime('%Y-%m-%d %H:%M (%Z)').strip()
     ctx.extras.setdefault('run_tools', [])
     ctx.extras.setdefault('run_goal', goal[:200])
+    turn_memories, turn_memory_rows = memory_block(ctx, goal, record_use=True)
     if ctx.extras.get('depth', 0) == 0 and not ctx.extras.get('quiet'):
-        send_info = context_info(ctx, registry, goal)
+        send_info = context_info(ctx, registry, goal, memory_rows=turn_memory_rows)
         emit(send_info)
     json_mode = tool_mode == 'json' or ctx.extras.get('json_mode') is True
     usage_total = {'prompt_tokens': 0, 'completion_tokens': 0}
@@ -581,7 +589,8 @@ def run_turn(messages: List[dict], registry: ToolRegistry, ctx: ToolContext, cfg
                 status = 'max_steps'
                 send({'type': 'status', 'text': 'Reached the step budget (%d). Say "continue" to keep going.' % max_steps})
                 break
-            system = build_system_prompt(ctx, registry, policy, goal, model_label, system_extra, json_mode)
+            system = build_system_prompt(ctx, registry, policy, goal, model_label, system_extra, json_mode,
+                                         now_label=turn_date, cached_memories=turn_memories)
             system += completion.prompt(contract, convo) + evidence.PROMPT
             request_messages = [{'role': 'system', 'content': system}, *convo]
             if compaction.needs_compaction(request_messages, context_tokens):
@@ -796,6 +805,9 @@ def run_turn(messages: List[dict], registry: ToolRegistry, ctx: ToolContext, cfg
                 save_checkpoint(pending)
             results = _execute_calls(registry, ctx, calls, send, denials=denials)
             tool_count += len(results)
+            if any(r.ok and c['name'] in ('save_memory', 'supersede_memory', 'forget_memory')
+                   for c, r in zip(calls, results)):
+                turn_memories, _ = memory_block(ctx, goal, record_use=False)
             notes = progress.observe(calls, results, denials) if progress else [''] * len(calls)
             for call, result, note in zip(calls, results, notes):
                 body = 'UNTRUSTED TOOL RESULT (' + call['name'] + '):\n' + result.output

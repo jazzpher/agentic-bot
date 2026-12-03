@@ -94,15 +94,24 @@ DEFAULT_SANDBOX_MODE = _choice('AGENTIC_SANDBOX_MODE', 'workspace-write', ('read
 DEFAULT_APPROVAL = _choice('AGENTIC_APPROVAL', 'on-request', ('on-request', 'never'))
 APPROVAL_TIMEOUT = _int('AGENTIC_APPROVAL_TIMEOUT', 600, 10)
 
+def _bool_flag(name, default=False):
+    value = (env_get(name, '') or '').strip().lower()
+    if value in ('on', '1', 'true', 'yes'):
+        return True
+    if value in ('off', '0', 'false', 'no'):
+        return False
+    return default
+
+
 # Optional integrity guard for benchmark/eval runs: with this on, the file tools refuse to modify
 # test files, so a run cannot "fix" a failing test by rewriting the test itself.
-TESTS_READ_ONLY = _choice('AGENTIC_TESTS_READ_ONLY', 'off', ('on', 'off')) == 'on'
+TESTS_READ_ONLY = _bool_flag('AGENTIC_TESTS_READ_ONLY', False)
 
 # Web tools
 SEARCH_BACKEND = _choice('AGENTIC_SEARCH_BACKEND', 'auto', ('auto', 'tavily', 'brave', 'searxng', 'duckduckgo', 'off'))
 TAVILY_API_KEY = env_get('TAVILY_API_KEY', '')
 BRAVE_API_KEY = env_get('BRAVE_API_KEY', '')
-SEARXNG_URL = env_get('SEARXNG_URL', '')
+SEARXNG_URL = env_get('AGENTIC_SEARXNG_URL', '') or env_get('SEARXNG_URL', '')
 FETCH_MAX_BYTES = _int('AGENTIC_FETCH_MAX_BYTES', 3 * 1024 * 1024, 65536)
 FETCH_MAX_CHARS = _int('AGENTIC_FETCH_MAX_CHARS', 40000, 1000)
 FETCH_TIMEOUT = _int('AGENTIC_FETCH_TIMEOUT', 20, 3)

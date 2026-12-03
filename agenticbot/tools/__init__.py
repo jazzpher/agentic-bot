@@ -243,11 +243,13 @@ def bound_output(text, limit=None):
 class ToolRegistry:
     def __init__(self):
         self._tools: Dict[str, ToolSpec] = {}
+        self._lock = threading.RLock()
 
     def register(self, spec: ToolSpec):
-        if spec.name in self._tools:
-            raise ValueError('Duplicate tool: ' + spec.name)
-        self._tools[spec.name] = spec
+        with self._lock:
+            if spec.name in self._tools:
+                raise ValueError('Duplicate tool: ' + spec.name)
+            self._tools[spec.name] = spec
         return spec
 
     def tool(self, name, description, parameters, **kwargs):
@@ -257,39 +259,51 @@ class ToolRegistry:
         return decorator
 
     def names(self):
-        return list(self._tools)
+        with self._lock:
+            return list(self._tools)
 
     def unregister(self, name):
-        return self._tools.pop(name, None)
+        with self._lock:
+            return self._tools.pop(name, None)
 
     def names_for(self, ctx):
-        return [name for name, spec in self._tools.items() if spec.available is None or spec.available(ctx)]
+        with self._lock:
+            items = list(self._tools.items())
+        return [name for name, spec in items if spec.available is None or spec.available(ctx)]
 
     def describe(self):
         """Public summary for /capabilities and the CLI."""
+        with self._lock:
+            values = list(self._tools.values())
         return [{'name': t.name, 'description': t.description.split('\n')[0][:200], 'category': t.category, 'mutates': t.mutates}
-                for t in self._tools.values()]
+                for t in values]
 
     def get(self, name):
-        return self._tools.get(name)
+        with self._lock:
+            return self._tools.get(name)
 
     def __contains__(self, name):
-        return name in self._tools
+        with self._lock:
+            return name in self._tools
 
     def __len__(self):
-        return len(self._tools)
+        with self._lock:
+            return len(self._tools)
 
     def specs(self, ctx=None):
-        for spec in self._tools.values():
+        with self._lock:
+            values = list(self._tools.values())
+        for spec in values:
             if ctx is not None and spec.available is not None and not spec.available(ctx):
                 continue
             yield spec
 
     def subset(self, names):
         sub = ToolRegistry()
-        for name in names:
-            if name in self._tools:
-                sub.register(self._tools[name])
+        with self._lock:
+            picked = [self._tools[name] for name in names if name in self._tools]
+        for spec in picked:
+            sub.register(spec)
         return sub
 
     def openai_tools(self, ctx=None):
@@ -307,14 +321,16 @@ class ToolRegistry:
 
     def execute(self, ctx: ToolContext, name, arguments) -> ToolResult:
         started = time.monotonic()
-        spec = self._tools.get(name)
+        with self._lock:
+            spec = self._tools.get(name)
+            available_names = None if spec is not None else list(self._tools)
         if spec is None:
-            close = suggest_tool(name, self._tools)
+            close = suggest_tool(name, available_names)
             hint = (' Did you mean ' + ' or '.join(close) + '? Call it by that exact name.' if close else
                     ' Call one of the listed tools by its exact name.')
             return ToolResult(name, arguments if isinstance(arguments, dict) else {},
                               'Tool error: unknown tool ' + str(name) + '.' + hint +
-                              ' Available: ' + ', '.join(self._tools), False,
+                              ' Available: ' + ', '.join(available_names), False,
                               time.monotonic() - started)
         if isinstance(arguments, str):
             try:

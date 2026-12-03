@@ -230,6 +230,50 @@ def offline_command(shell):
     return shell
 
 
+class _WinJob:
+    """Windows Job Object attached to a subprocess so TerminateJobObject kills the entire process tree."""
+
+    def __init__(self, proc):
+        self.handle = None
+        self._k32 = None
+        if os.name != 'nt':
+            return
+        try:
+            import ctypes
+            k32 = ctypes.windll.kernel32
+            k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+            k32.CreateJobObjectW.restype = ctypes.c_void_p
+            k32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            k32.AssignProcessToJobObject.restype = ctypes.c_int
+            k32.TerminateJobObject.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+            k32.TerminateJobObject.restype = ctypes.c_int
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            k32.CloseHandle.restype = ctypes.c_int
+            job = k32.CreateJobObjectW(None, None)
+            if not job:
+                return
+            if not k32.AssignProcessToJobObject(job, int(proc._handle)):
+                k32.CloseHandle(job)
+                return
+            self.handle = job
+            self._k32 = k32
+        except Exception:  # noqa: BLE001
+            self.handle = None
+
+    def terminate(self):
+        if self.handle and self._k32 is not None:
+            return bool(self._k32.TerminateJobObject(self.handle, 1))
+        return False
+
+    def close(self):
+        if self.handle and self._k32 is not None:
+            handle, self.handle = self.handle, None
+            try:
+                self._k32.CloseHandle(handle)
+            except Exception:  # noqa: BLE001
+                pass
+
+
 class SubprocessBackend:
     name = 'subprocess'
     isolated = False
@@ -258,26 +302,30 @@ class SubprocessBackend:
             {'creationflags': getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)}
         proc = subprocess.Popen(shell, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, **popen_kwargs)
+        job = _WinJob(proc)
         timed_out = stopped = False
         deadline = time.monotonic() + timeout
-        while True:
-            try:
-                out, err = proc.communicate(timeout=0.2)
+        try:
+            while True:
+                try:
+                    out, err = proc.communicate(timeout=0.2)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+                if stop is not None and stop.is_set():
+                    stopped = True
+                elif time.monotonic() >= deadline:
+                    timed_out = True
+                else:
+                    continue
+                self._kill(proc, job)
+                try:
+                    out, err = proc.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    out, err = b'', b''
                 break
-            except subprocess.TimeoutExpired:
-                pass
-            if stop is not None and stop.is_set():
-                stopped = True
-            elif time.monotonic() >= deadline:
-                timed_out = True
-            else:
-                continue
-            self._kill(proc)
-            try:
-                out, err = proc.communicate(timeout=5)
-            except subprocess.TimeoutExpired:
-                out, err = b'', b''
-            break
+        finally:
+            job.close()
         duration = time.monotonic() - started
         stdout, t1 = _bound(out)
         stderr, t2 = _bound(err, limit=config.COMMAND_MAX_OUTPUT // 4)
@@ -285,13 +333,19 @@ class SubprocessBackend:
                              timed_out, t1 or t2, self.name, False, stopped)
 
     @staticmethod
-    def _kill(proc):
+    def _kill(proc, job=None):
         try:
             if os.name == 'posix':
                 os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            elif job is not None and job.terminate():
+                return
             else:
-                proc.kill()
-        except (ProcessLookupError, PermissionError, OSError):
+                res = subprocess.run(['taskkill', '/F', '/T', '/PID', str(proc.pid)],
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL, timeout=15)
+                if res.returncode != 0:
+                    proc.kill()
+        except (ProcessLookupError, PermissionError, OSError, subprocess.SubprocessError):
             try:
                 proc.kill()
             except OSError:

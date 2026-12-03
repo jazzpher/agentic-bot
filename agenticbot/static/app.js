@@ -108,7 +108,7 @@ function toolCard(ev) {
   const args = el('pre', 'targs'), out = el('pre', 'tout', '');
   let argsText = ''; try { argsText = clipped(JSON.stringify(ev.arguments, null, 1), ARG_LIMIT); } catch (_) {}
   card._meta = meta; card._out = out; card._id = ev.id; card._tool = ev.name;
-  card._artifactPath = ['write_file', 'edit_file', 'create_docx'].includes(ev.name) && ev.arguments && ev.arguments.path;
+  card._artifactPath = ['write_file', 'edit_file', 'write_docx', 'create_docx'].includes(ev.name) && ev.arguments && ev.arguments.path;
   // Details payloads are attached and painted only when requested.
   card.addEventListener('toggle', () => {
     if (!card.open) return;

@@ -45,11 +45,16 @@ const c4=ctx.toolCard({id:'w4',name:'create_docx',arguments:{path:'report.docx'}
 ctx.finishToolCard({id:'w4',ok:true,output:'ok'});
 assert.equal(pane.hidden,true,'closed pane is not forced open');
 assert.equal(list.children.length,2);
-// reopening lists both, newest first
+// real write_docx tool name is also captured as an artifact
+const c5=ctx.toolCard({id:'w5',name:'write_docx',arguments:{path:'invite.docx'}});
+ctx.finishToolCard({id:'w5',ok:true,output:'ok'});
+assert.equal(list.children.length,3);
+// reopening lists all, newest first
 ctx.toggleArtifacts(true);
 assert.equal(pane.hidden,false);
-assert.equal(list.children.length,2);
-assert.equal(list.children[0].children[0].children[0].textContent,'report.docx');
+assert.equal(list.children.length,3);
+assert.equal(list.children[0].children[0].children[0].textContent,'invite.docx');
+assert.equal(list.children[1].children[0].children[0].textContent,'report.docx');
 // clearing (new chat / other conversation) empties it
 ctx.clearArtifacts();
 assert.equal(list.children.length,1);

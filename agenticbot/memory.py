@@ -364,7 +364,7 @@ class MemoryStore:
                     ' ORDER BY m.pinned DESC, m.updated DESC LIMIT :lim', params).fetchall()
         return [self._row(r) for r in rows]
 
-    def relevant(self, owner, query, limit=MAX_INJECT, recent=RECENT_FILL):
+    def relevant(self, owner, query, limit=MAX_INJECT, recent=RECENT_FILL, record_use=True):
         """Pinned memories first, then the best matches for the query, then up to ``recent`` of the newest
         notes (so a short greeting that matches no keyword still carries the basics); bounded for prompt
         injection. Only current rows are eligible in every step."""
@@ -395,11 +395,13 @@ class MemoryStore:
             if used + len(m['text']) > MAX_INJECT_CHARS:
                 break
             out.append(m); used += len(m['text'])
-        if out:
+        if out and record_use:
+            ids = [m['id'] for m in out]
+            placeholders = ','.join('?' for _ in ids)
             with self.lock:
-                ts = time.time()
-                for m in out:
-                    self.db.execute('UPDATE memories SET last_used=?, uses=uses+1 WHERE id=?', (ts, m['id']))
+                ts = float(self._now())
+                self.db.execute('UPDATE memories SET last_used=?, uses=uses+1 WHERE id IN (' + placeholders + ')',
+                                [ts, *ids])
         return out
 
     @staticmethod
